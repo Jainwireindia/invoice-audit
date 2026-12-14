@@ -4,7 +4,7 @@
 // per browser/machine so an "updated" notice can be shown after an update (see
 // loadPersisted()). This is purely a tracking label — it has no effect on parsing
 // or matching logic.
-const APP_VERSION = 'v8.10';
+const APP_VERSION = 'v8.11';
 // The Invoice Audit Google Sheet — opened from "Sync & login", the sidebar and the master screens.
 // The sheet script also reports its own address on every sync, which takes over if it ever moves.
 // v8.3: the company's Apps Script web app is built in — nobody has to paste it. (Redeploy with
@@ -899,7 +899,8 @@ async function extractPdfLinesForParsing(pdfjsDoc){
     perPage.push({
       lines: pageLines,
       // An e-Way Bill page with no item table on it.
-      ewayOnly: /e-?\s*way\s*bill/i.test(pageText) && !/description of goods/i.test(pageText),
+      // (the header can print on two lines: "Description of" / "Goods and Services")
+      ewayOnly: /e-?\s*way\s*bill/i.test(pageText) && !/description\s+of\s+goods|description\s+of\b[\s\S]{0,60}?\bHSN/i.test(pageText),
       isCopy: /\(\s*(DUPLICATE|TRIPLICATE)\s+FOR\b/i.test(pageText)
     });
   }
@@ -964,6 +965,7 @@ function parseInvoiceDeterministic(lines){
   // v6.2 self-check data: the tax rows (CGST/SGST/IGST/Round Off) between the item table and the
   // Total row are added up, so the read can be checked as subtotal + tax + round-off = total.
   let taxSum = 0, taxLines = 0, roundOff = 0;
+  const charges = [];   // "Handling Charges 900.00", freight, loading … — billed lines with no serial number
   const lastNum = (s) => {
     const nums = String(s).replace(/\(cid:\d+\)/g, ' ').match(/-?[\d,]+(?:\.\d+)?/g) || [];
     return nums.length ? detParseMoney(nums[nums.length - 1]) : null;
@@ -971,7 +973,10 @@ function parseInvoiceDeterministic(lines){
   for(const l of lines){
     const t = detLineText(l);
     const tt = t.trim();
-    if(/Description\s+of\s+Goods/i.test(t)){ sawHeader = true; inTable = true; continue; }
+    // Item-table header. Newer Tally prints wrap it: "Sl | Description of | HSN/SAC | Quantity …" with
+    // "No. | Goods and Services" on the line below — so "Description of" + HSN/Quantity on the same
+    // line counts too.
+    if(!sawHeader && (/Description\s+of\s+Goods/i.test(t) || (/Description\s+of\b/i.test(t) && /\b(HSN|Quantity)\b/i.test(t)))){ sawHeader = true; inTable = true; continue; }
     if(!sawHeader) continue;
     if(/^Total\b/.test(tt)) break;
     if(/^(CGST|SGST|IGST)\b/i.test(tt)){
@@ -1005,6 +1010,9 @@ function parseInvoiceDeterministic(lines){
       else items[items.length - 1].description += ' ' + cont; // wrapped continuation, e.g. a trailing "100ft"
     }else if(bucket.amt.length && !bucket.desc.length && !bucket.slno.length && !bucket.hsn.length){
       taxableTotal = detParseMoney(bucket.amt.join(' ')); // the unlabeled subtotal row above CGST/SGST
+    }else if(bucket.amt.length && bucket.desc.length && !bucket.slno.length && !bucket.qty.length && items.length){
+      const a = detParseMoney(bucket.amt.join(' '));
+      if(a !== null) charges.push({ name: bucket.desc.join(' ').trim(), amount: a });
     }
   }
   const sellerFound = fullTextLines.some(t => /JAIN\s*WIRE/i.test(t));
@@ -1035,7 +1043,7 @@ function parseInvoiceDeterministic(lines){
 
   return {
     data: { partyName, invoiceNumber, invoiceDate, taxableTotal, grandTotal, eWayBillNumber, sellerGstin, items: parsedItems,
-            _check: { taxSum, taxLines, roundOff, sellerFound } },
+            charges, _check: { taxSum, taxLines, roundOff, sellerFound, chargeSum: charges.reduce((t, c) => t + c.amount, 0) } },
     code: null, reason: null
   };
 }
@@ -1085,20 +1093,25 @@ function sanityCheckInvoice(data){
   });
 
   const lineSum = items.reduce((s, it) => s + (Number(it.amount) || 0), 0);
-  if(data.taxableTotal === null || data.taxableTotal === undefined){
-    w.push('Subtotal (before tax) not found');
-  }else if(Math.abs(lineSum - data.taxableTotal) > 1){
-    w.push(`Lines add up to ₹${fmt(lineSum)}, but the subtotal printed is ₹${fmt(data.taxableTotal)} — a line may be missing or misread`);
+  const chargeSum = chk.chargeSum || 0;   // handling / freight lines are part of the taxable value
+  let subtotal = data.taxableTotal;
+  if(subtotal === null || subtotal === undefined){
+    // Some prints have no separate subtotal row: items + charges, then the tax lines straight away.
+    if(chk.taxLines && data.grandTotal !== null && data.grandTotal !== undefined) subtotal = lineSum + chargeSum;
+    else w.push('Subtotal (before tax) not found');
+  }else if(Math.abs(lineSum - subtotal) > 1 && Math.abs(lineSum + chargeSum - subtotal) > 1){
+    w.push(`Lines add up to ₹${fmt(lineSum)}${chargeSum ? ` (+ ₹${fmt(chargeSum)} charges)` : ''}, but the subtotal printed is ₹${fmt(subtotal)} — a line may be missing or misread`);
   }
   if(data.grandTotal === null || data.grandTotal === undefined){
     w.push('Grand total not found');
-  }else if(data.taxableTotal !== null && data.taxableTotal !== undefined){
+  }else if(subtotal !== null && subtotal !== undefined){
+    if(Math.abs(lineSum - subtotal) <= 1 && chargeSum) subtotal += chargeSum;   // printed subtotal was items only
     if(!chk.taxLines){
       w.push('No CGST / SGST / IGST lines found under the items');
     }else{
-      const built = data.taxableTotal + chk.taxSum + (chk.roundOff || 0);
+      const built = subtotal + chk.taxSum + (chk.roundOff || 0);
       if(Math.abs(built - data.grandTotal) > 1){
-        w.push(`Subtotal ₹${fmt(data.taxableTotal)} + tax ₹${fmt(chk.taxSum)} + round-off ₹${fmt(chk.roundOff || 0)} = ₹${fmt(built)}, but the total printed is ₹${fmt(data.grandTotal)}`);
+        w.push(`Subtotal ₹${fmt(subtotal)} + tax ₹${fmt(chk.taxSum)} + round-off ₹${fmt(chk.roundOff || 0)} = ₹${fmt(built)}, but the total printed is ₹${fmt(data.grandTotal)}`);
       }
     }
   }
