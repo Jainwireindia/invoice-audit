@@ -124,7 +124,8 @@ function parsePlanSpec(rawName){
   const name = String(rawName || '').trim();
   const s = name.toLowerCase().replace(/[\u00d7\u2715]/g, 'x');
   // Second plan style: "Diamond 65x65x4.1mm 12x5" (aperture x aperture x thickness mm, then length x height)
-  const m2 = s.match(/(\d+(?:\/\d+)?)\s*x\s*(\d+(?:\/\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*mm\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/);
+  // (also "65x65x5.3mmx12x4" — an x straight after the mm)
+  const m2 = s.match(/(\d+(?:\/\d+)?)\s*x\s*(\d+(?:\/\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*mm\s*x?\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/);
   if(m2){
     const q2 = s.slice(0, m2.index).replace(/[^a-z ]+/g, ' ').trim().replace(/\s+/g, ' ');
     const rest2 = s.slice(m2.index + m2[0].length);
@@ -136,7 +137,18 @@ function parsePlanSpec(rawName){
     };
   }
   const m = s.match(/(\d+(?:\/\d+)?)\s*x\s*(\d+(?:\/\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/);
-  if(!m) return { kind: 'other', label: name };
+  if(!m){
+    // Roll written with its wire in mm and one width: "40x20x2.2mmx5", "17x17x2mmx4 lite",
+    // "40x40 2.2mm 5ft", "17x17 2.2mm lite 4ft", "25x25x2.5mmx3f". Not chainlink / PVC / chicken mesh,
+    // whose rolls aren't the standard 50ft.
+    const r3 = s.match(/(\d+)\s*x\s*(\d+)\s*(?:x\s*|\s+)(\d+(?:\.\d+)?)\s*mm\s*(?:x\s*|\s+)?(?:lite\s+)?(\d+(?:\.\d+)?)\s*(?:ft|f)?(?![\d.]|\s*x)/);
+    if(r3 && !/\b(ch|chain|chainlink|pvc|chicken|perf)\b/.test(s)){
+      const lite3 = /\blite\b/.test(s), heavy3 = /\bheavy\b/.test(s);
+      return { kind: 'roll', label: name, ap: r3[1] + 'x' + r3[2], lite: lite3, heavy: heavy3, thickMm: parseFloat(r3[3]),
+        asSheet: { L: null, H: null, thickCode: null }, asRoll: { gauge: r3[3] + 'mm', widthFt: parseFloat(r3[4]) } };
+    }
+    return { kind: 'other', label: name };
+  }
   const n3 = parseFloat(m[3]), n4 = parseFloat(m[4]);
   const rest = s.slice(m.index + m[0].length).trim();
   const qualifier = s.slice(0, m.index).replace(/[^a-z ]+/g, ' ').trim().replace(/\s+/g, ' ');
@@ -155,7 +167,16 @@ function parseBillSpec(desc){
   // Tally sometimes prints the size as 12×5 (multiplication sign) instead of 12x5.
   const t = String(desc || '').replace(/[\u00d7\u2715]/g, 'x').replace(/\s+/g, ' ').trim();
   const m = t.match(/\b(sheet|roll)(?:\s+mesh)?\s+(\d+(?:\.\d+)?)\s*mm\s*x\s*(\d+(?:\.\d+)?)\s*mm\s+(\d+(?:\.\d+)?)\s*mm\s+(\S+)/i);
-  if(!m) return { kind: 'other', raw: t };
+  if(!m){
+    // Ernakulam-style names also billed here: "Gi Sheet Mesh 65mm x 65mm x 5.30mm x 12ft x 4ft",
+    // "Gi Weldmesh 17mm x 17mm x 1.10mm x 3ft" (one ft = a roll's width, two = a sheet's L x H).
+    const e = t.match(/\b(sheet(?:\s+mesh)?|roll(?:\s+mesh)?|weld\s*mesh)\s+(\d+(?:\.\d+)?)\s*mm\s*x\s*(\d+(?:\.\d+)?)\s*mm\s*x\s*(\d+(?:\.\d+)?)\s*mm\s*x\s*(\d+(?:\.\d+)?)\s*ft(?:\s*x\s*(\d+(?:\.\d+)?)\s*ft)?/i);
+    if(!e) return { kind: 'other', raw: t };
+    const ap2 = [parseFloat(e[2]), parseFloat(e[3])], th2 = parseFloat(e[4]);
+    if(e[6] != null) return { kind: 'sheet', raw: t, ap: ap2, thick: th2, L: parseFloat(e[5]), H: parseFloat(e[6]) };
+    if(/sheet/i.test(e[1])) return { kind: 'other', raw: t };
+    return { kind: 'roll', raw: t, ap: ap2, thick: th2, widthFt: parseFloat(e[5]) };
+  }
   const kind = m[1].toLowerCase();
   const ap = [parseFloat(m[2]), parseFloat(m[3])];
   const thick = parseFloat(m[4]);
@@ -346,9 +367,10 @@ function scorePlanRow(planRow, billSpec, qty, rate, unit){
   }else{
     if(ps.asRoll.widthFt === billSpec.widthFt) s += 25; else return 0;
   }
-  const known = knownThickness(ps, pk);
+  // Wire written in the code itself ("40x20x2.2mmx5") is approximate (2.2 for 2.3, 2 lite for 1.9).
+  const known = ps.thickMm != null ? ps.thickMm : knownThickness(ps, pk), tolT = ps.thickMm != null ? 0.15 : 0.06;
   if(known != null && billSpec.thick != null){
-    if(Math.abs(known - billSpec.thick) <= 0.06) s += 10; else s -= 12;
+    if(Math.abs(known - billSpec.thick) <= tolT + 1e-9) s += 10; else s -= 12;
   }
   return Math.max(0, Math.min(100, s));
 }
@@ -430,6 +452,7 @@ function findCodeLabel(code){
   if(ps.kind === 'sheet'){
     return `Sheet ${apTxt} · ${ps.asSheet.L}×${ps.asSheet.H} ft${th != null ? ' · ' + th + 'mm wire' : ''}`;
   }
+  if(ps.thickMm != null) return `Roll ${apTxt} · ${ps.asRoll.widthFt}ft wide · ${ps.thickMm}mm wire${ps.lite ? ' lite' : ''}`;
   return `Roll ${apTxt} · ${ps.asRoll.widthFt}ft wide · ${ps.asRoll.gauge}g${ps.lite ? ' lite' : ''}${th != null ? ' · ' + th + 'mm wire' : ''}`;
 }
 
@@ -493,6 +516,23 @@ function convertExcelQtyToBilledUnit(nos, row, planRow){
   return nos;
 }
 
+// How the plan qty became the billed qty, for the message: " (3 nos × 12 × 4 ft)", " (2 bundles × 25 kg)".
+function cltQtyBasis(row, cat){
+  if(row.planBundle) return ` (${fmtQty(row.planBundle.n)} bundle${row.planBundle.n === 1 ? '' : 's'} × ${fmtQty(row.planBundle.w)} kg)`;
+  if((row.category === 'sheet' || row.category === 'roll') && row.planNos != null){
+    const L = (row.customLengthFt !== null && row.customLengthFt !== '' && !isNaN(row.customLengthFt)) ? row.customLengthFt : (cat || {}).lengthFt;
+    return ` (${fmtQty(row.planNos)} nos × ${L} × ${row.heightFt} ft)`;
+  }
+  return '';
+}
+// The unit of a plan qty: pieces for sheets / rolls, bundles or kg for wire.
+function branchPlanQtyUnit(code){
+  const ps = parsePlanSpec(code);
+  if(ps.kind === 'sheet' || ps.kind === 'roll') return 'nos';
+  const mi = masterSingleForCode(code);
+  if(mi && mi.bundleKg > 0) return '';   // could be bundles or kg on the plan
+  return mi && mi.unit ? mi.unit : '';
+}
 // Bundle weight for a kg line: the item list (bill name, then the plan code), else "25kg bundle"
 // written in the bill name or plan code. null = not a bundled item.
 function bundleKgFor(row){
@@ -536,7 +576,7 @@ function computeRow(row){
   if(!row.notDispatchedButBilled && row.orderedQty !== null && row.orderedQty !== '' && !isNaN(row.orderedQty)){
     if(Math.abs(row.orderedQty - row.quantity) > (cat.tolQty || 0) + 1e-9){
       qtyMismatch = true;
-      qtyWarning = `Actual qty ${fmtQty(row.orderedQty)}, billed qty is ${fmtQty(row.quantity)}`;
+      qtyWarning = `Actual qty ${qtyU(row.orderedQty, row.unit)}${cltQtyBasis(row, cat)}, billed qty is ${qtyU(row.quantity, row.unit)}`;
     }
   }
 

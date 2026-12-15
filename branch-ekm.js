@@ -608,6 +608,7 @@ function guessBestBlock(buyerName, blocks){
 // so it can prefill "ordered qty" for comparison against the billed qty.
 function convertExcelQtyToBilledUnit(excelQty, row){
   if(excelQty === null || excelQty === undefined || isNaN(excelQty)) return null;
+  row.planNos = excelQty;   // kept for the message ("2 bundles × 25 kg")
   const u = (row.unit || '').toUpperCase();
   if(u.includes('KG')){
     const info = getBundleInfo(row.description);
@@ -652,6 +653,21 @@ function detColOf(it){
   const x = it.x;   // Ernakulam: placed by the text's LEFT edge (as calibrated on EKM bills)
   for(const name in DET_COLS){ const [lo,hi] = DET_COLS[name]; if(x >= lo && x < hi) return name; }
   return null;
+}
+
+// How the loading-list qty became the billed qty, for the message ("2 bundles × 25 kg").
+function qtyBasisEkm(row){
+  const n = row.planNos;
+  if(!row.excelCode || n === null || n === undefined || isNaN(n)) return '';
+  if(unitKey(row.unit) === 'kg'){ const info = getBundleInfo(row.description); return info.bundled ? ` (${fmtQty(n)} bundle${n === 1 ? '' : 's'} × ${fmtQty(info.weightKg)} kg)` : ''; }
+  return '';
+}
+// The unit of a loading-list qty: bags for bundled wire, else the item's billing unit.
+function branchPlanQtyUnit(code){
+  const mi = masterSingleForCode(code);
+  const label = mi ? mi.name : findCodeLabel(code);
+  if(label && getBundleInfo(label).bundled) return 'bundle';
+  return mi && mi.unit ? mi.unit : '';
 }
 
 // ===================== ROW COMPUTATION =====================
@@ -699,7 +715,7 @@ function computeRow(row){
     if(info.bundled){
       const rem = row.quantity % info.weightKg;
       if(rem > 0.05 && (info.weightKg - rem) > 0.05){
-        bundleWarning = `${row.quantity}kg doesn't divide evenly into ${info.weightKg}kg bundles`;
+        bundleWarning = `${fmtQty(row.quantity)} kg doesn't divide evenly into ${fmtQty(info.weightKg)} kg bundles`;
       }
     }
   }
@@ -714,7 +730,7 @@ function computeRow(row){
     const qtyEpsilon = 1e-6;
     if(Math.abs(row.orderedQty - row.quantity) > qtyEpsilon){
       qtyMismatch = true;
-      qtyWarning = `Actual qty ${fmtQty(row.orderedQty)}, billed qty is ${fmtQty(row.quantity)}`;
+      qtyWarning = `Actual qty ${qtyU(row.orderedQty, row.unit)}${qtyBasisEkm(row)}, billed qty is ${qtyU(row.quantity, row.unit)}`;
     }
   }
 

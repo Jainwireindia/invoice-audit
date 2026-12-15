@@ -4,7 +4,7 @@
 // per browser/machine so an "updated" notice can be shown after an update (see
 // loadPersisted()). This is purely a tracking label — it has no effect on parsing
 // or matching logic.
-const APP_VERSION = 'v9.1.0';
+const APP_VERSION = 'v9.2.0';
 // The Invoice Audit Google Sheet — opened from "Sync & login", the sidebar and the master screens.
 // The sheet script also reports its own address on every sync, which takes over if it ever moves.
 // v8.3: the company's Apps Script web app is built in — nobody has to paste it. (Redeploy with
@@ -305,7 +305,7 @@ function gatherBillDiscrepancies(record){
     const claimedCodes = new Set(record.items.map(r => r.excelCode).filter(Boolean).map(normalize));
     block.activeRows.filter(r => !claimedCodes.has(normalize(r.code))).forEach(r => {
       const label = findCodeLabel(r.code);
-      issues.push(`Item dispatched but not billed — Excel: ${r.code}${label ? ' — ' + label : ''} (qty ${r.qty !== null && r.qty !== undefined ? fmtQty(r.qty) : '—'})`);
+      issues.push(`Item dispatched but not billed — Excel: ${r.code}${label ? ' — ' + label : ''} (${planQtyText(r)})`);
     });
   }
 
@@ -932,6 +932,9 @@ function parseInvoiceDeterministic(lines){
   const invoiceNumber = findVal(/Invoice\s*No\.?:?\s*(\S+)/i);
   const invoiceDate = findVal(/\bDated:?\s*(\S+)/i);
   const eWayBillNumber = findVal(/e-?\s*Way\s*Bill\s*No\.?:?\s*(\d+)/i);
+  // "Motor Vehicle No.: KL07CY8212" (page 1) or "Vehicle No. : KL07CY8212" (e-Way Bill page)
+  const vehRaw = findVal(/Vehicle\s*No\.?\s*:?\s*([A-Z]{2}[\s-]*\d{1,2}[\s-]*[A-Z]{0,3}[\s-]*\d{1,4})\b/i);
+  const vehicleNo = vehRaw ? vehRaw.replace(/[\s-]+/g, '').toUpperCase() : null;
 
   // Party name: the line right below the "Buyer" label, restricted to THAT label's own text
   // column — anchored on the "Buyer" word itself (not the whole row's leftmost x), since that
@@ -1042,7 +1045,7 @@ function parseInvoiceDeterministic(lines){
   });
 
   return {
-    data: { partyName, invoiceNumber, invoiceDate, taxableTotal, grandTotal, eWayBillNumber, sellerGstin, items: parsedItems,
+    data: { partyName, invoiceNumber, invoiceDate, taxableTotal, grandTotal, eWayBillNumber, vehicleNo, sellerGstin, items: parsedItems,
             charges, _check: { taxSum, taxLines, roundOff, sellerFound, chargeSum: charges.reduce((t, c) => t + c.amount, 0) } },
     code: null, reason: null
   };
@@ -1088,7 +1091,7 @@ function sanityCheckInvoice(data){
     const calc = it.quantity * it.rate;
     const tol = Math.max(1, Math.abs(it.amount) * 0.001, Math.abs(it.quantity) * 0.006);
     if(Math.abs(calc - it.amount) > tol){
-      w.push(`Line ${n}: ${fmtQty(it.quantity)} × ₹${fmt(it.rate)} = ₹${fmt(calc)}, but the amount printed is ₹${fmt(it.amount)}`);
+      w.push(`Line ${n}: ${qtyU(it.quantity, it.unit)} × ₹${fmt(it.rate)} = ₹${fmt(calc)}, but the amount printed is ₹${fmt(it.amount)}`);
     }
   });
 
@@ -1146,7 +1149,7 @@ function renderCard(record, container, prepend){
     <div class="stamp pending" data-stamp>Awaiting rates</div>
     <div class="meta">
       <p class="vendor">${escapeHtml(parsed.partyName || record.filename)}</p>
-      <p class="subline"><span class="seq-tag">#${record.seq}</span> ${escapeHtml(parsed.invoiceNumber || 'No invoice #')} · ${escapeHtml(parsed.invoiceDate || 'no date read')} · <span class="file-tag" title="File name">${escapeHtml(record.filename)}</span>${sellerEntityLabel(parsed) && Object.keys(BRANCH.gstins).length > 1 ? ` · <span class="entity-tag" title="Seller GSTIN ${escapeHtml(parsed.sellerGstin)}">${escapeHtml(sellerEntityLabel(parsed))}</span>` : ''}</p>
+      <p class="subline"><span class="seq-tag">#${record.seq}</span> ${escapeHtml(parsed.invoiceNumber || 'No invoice #')} · ${escapeHtml(parsed.invoiceDate || 'no date read')}${parsed.vehicleNo ? ` · <span class="veh-tag" title="Motor vehicle no.">🚚 ${escapeHtml(parsed.vehicleNo)}</span>` : ''} · <span class="file-tag" title="File name">${escapeHtml(record.filename)}</span>${sellerEntityLabel(parsed) && Object.keys(BRANCH.gstins).length > 1 ? ` · <span class="entity-tag" title="Seller GSTIN ${escapeHtml(parsed.sellerGstin)}">${escapeHtml(sellerEntityLabel(parsed))}</span>` : ''}</p>
     </div>
     <div class="total-check-row">${totalCheckHtml}</div>
     <div data-read-check></div>
@@ -1300,7 +1303,7 @@ function renderMissingItems(card, record){
   if(!missing.length){ container.innerHTML = ''; return []; }
   container.innerHTML = `<div class="missing-items-box">` + missing.map(r => {
     const label = findCodeLabel(r.code);
-    return `<div class="missing-item-row">⚠ Item dispatched but not billed — Excel: ${escapeHtml(r.code)}${label ? ' — ' + escapeHtml(label) : ''} (qty ${r.qty !== null && r.qty !== undefined ? fmtQty(r.qty) : '—'})</div>`;
+    return `<div class="missing-item-row">⚠ Item dispatched but not billed — Excel: ${escapeHtml(r.code)}${label ? ' — ' + escapeHtml(label) : ''} (${escapeHtml(planQtyText(r))})</div>`;
   }).join('') + `</div>`;
   return missing;
 }
@@ -1958,6 +1961,7 @@ function renderOverview(){
         <button id="ovNext" ${attention ? '' : 'disabled'} title="Shortcut: press N">Next needing attention →</button>
         <button id="ovExport">⬇ Day summary (CSV)</button>
         <button id="ovWa" class="wa-btn" title="A picture of the whole day's results — paste it into WhatsApp">📱 Day summary for WhatsApp</button>
+        ${currentView === 'local' ? '' : '<button id="ovVeh" title="Vehicle-wise result of the day — copy and send">🚚 Vehicle report</button>'}
         <button id="ovSendLog" title="Write every bill's current result to the Audit Log tab of the Google Sheet">📤 Send all to Audit Log</button>
         <label class="ov-collapse"><input type="checkbox" id="ovCollapse" ${document.body.classList.contains('collapse-verified') ? 'checked' : ''}> Fold verified bills</label>
         <button id="ovClear" class="ov-danger" title="Removes every bill and the rate sheet / loading plan">Clear all</button>
@@ -1975,6 +1979,7 @@ function renderOverview(){
   overviewEl.querySelectorAll('tr[data-seq]').forEach(tr => tr.addEventListener('click', () => jumpToSeq(parseInt(tr.dataset.seq, 10))));
   overviewEl.querySelector('#ovNext').addEventListener('click', jumpToNextAttention);
   overviewEl.querySelector('#ovExport').addEventListener('click', exportDaySummary);
+  const vb = overviewEl.querySelector('#ovVeh'); if(vb) vb.addEventListener('click', showVehicleReport);
   overviewEl.querySelector('#ovWa').addEventListener('click', e => copyCanvasToClipboard(drawDayImage, e.currentTarget, 'day-summary-' + fmtDate(new Date()) + '.png'));
   overviewEl.querySelector('#ovSendLog').addEventListener('click', e => {
     const n = sendBillsToSheetLog(tabRecords());
@@ -2080,6 +2085,8 @@ document.addEventListener('keydown', e => {
 // ---- Dates: DD-MM-YYYY everywhere ------------------------------------------------------------
 function pad2(n){ return String(n).padStart(2, '0'); }
 function fmtDate(d){ return pad2(d.getDate()) + '-' + pad2(d.getMonth() + 1) + '-' + d.getFullYear(); }
+// Vehicle number as people say it: the last 4 digits ("KL07CY8212" → "8212").
+function vehShort(v){ const m = String(v || '').match(/(\d{1,4})$/); return m ? m[1] : ''; }
 // Bill dates as printed ("1-Sep-26", "01/09/2026") → 01-09-2026. Anything unrecognised is left as is.
 function toDDMMYYYY(text){
   const t = String(text || '').trim();
@@ -2422,6 +2429,7 @@ function sendBillsToSheetLog(records){
     details: gatherBillDiscrepancies(r),
     slabLoss: r.slabLoss || 0,
     type: r.local ? 'Local sale' : 'Loading list',
+    vehicle: r.parsed.vehicleNo || '',
     version: APP_VERSION
   }));
   if(!entries.length) return 0;
@@ -3826,6 +3834,14 @@ function waBox(ctx, y, lines, kind, head){
 }
 // What other people see (WhatsApp pictures, discrepancy log): a missing slab rate is only a note
 // for the person checking, so a bill whose only open point is that counts as verified.
+// A quantity with its unit, e.g. "144 sq.ft", "2 ROLL", "50 KG" (unit as printed on the bill).
+function qtyU(q, unit){ const u = String(unit || '').trim(); return `${fmtQty(q)}${u ? ' ' + u : ''}`; }
+// "qty 1 roll" for a loading-list / plan row: the plan's own unit when the branch can tell it.
+function planQtyText(r){
+  if(r.qty === null || r.qty === undefined) return 'qty —';
+  const u = typeof branchPlanQtyUnit === 'function' ? branchPlanQtyUnit(r.code, r.qty) : '';
+  return `qty ${fmtQty(r.qty)}${u ? ' ' + u : ''}`;
+}
 // Same wording in both branches: the billed quantity with its unit (UQC) as printed on the bill.
 function notDispatchedText(row){
   const u = String(row.unit || '').trim();
@@ -3858,7 +3874,7 @@ function drawBillImage(record){
   ctx.fillStyle = WA.ink; ctx.font = '700 26px Fraunces, Georgia, serif';
   waWrap(ctx, record.parsed.partyName || record.filename, WA.W - WA.PAD * 2).forEach(t => { ctx.fillText(t, WA.PAD, y); y += 33; });
   ctx.font = '500 15px "IBM Plex Mono", monospace'; ctx.fillStyle = WA.soft;
-  const sub = [record.parsed.invoiceNumber || 'No invoice no', record.parsed.invoiceDate || 'no date', local ? 'Local sale — checked against the rate slab' : (record.selectedBlockName ? 'Loading list: ' + record.selectedBlockName : 'Loading list: not matched')].join('  ·  ');
+  const sub = [record.parsed.invoiceNumber || 'No invoice no', record.parsed.invoiceDate || 'no date', ...(record.parsed.vehicleNo ? ['Vehicle ' + record.parsed.vehicleNo] : []), local ? 'Local sale — checked against the rate slab' : (record.selectedBlockName ? 'Loading list: ' + record.selectedBlockName : 'Loading list: not matched')].join('  ·  ');
   waWrap(ctx, sub, WA.W - WA.PAD * 2).forEach(t => { ctx.fillText(t, WA.PAD, y); y += 21; });
   y += 14;
   // what is wrong, in words
@@ -3938,6 +3954,77 @@ function drawBillImage(record){
   y += 30;
   return waCrop(c, y);
 }
+// ---- Vehicle report: the day's dispatch bills grouped by lorry -------------------------------
+//   Checking Complete 14-12-2026
+//   8212 - 2 mistakes, balance all okay
+//   9027 - all okay
+function vehicleReportText(detailed){
+  const recs = tabRecords().filter(r => !r.local).sort((a, b) => a.seq - b.seq);
+  if(!recs.length) return '';
+  // the bills' own date (the most common one), else today
+  const dc = {};
+  recs.forEach(r => { const d = toDDMMYYYY(r.parsed.invoiceDate); if(d) dc[d] = (dc[d] || 0) + 1; });
+  const day = Object.keys(dc).sort((a, b) => dc[b] - dc[a])[0] || fmtDate(new Date());
+  const groups = new Map();
+  recs.forEach(r => {
+    const v = r.parsed.vehicleNo || '';
+    if(!groups.has(v)) groups.set(v, []);
+    groups.get(v).push(r);
+  });
+  const keys = [...groups.keys()].sort((a, b) => (a ? 0 : 1) - (b ? 0 : 1) || vehShort(a).localeCompare(vehShort(b)));
+  const lines = [`Checking Complete ${day}`, ''];
+  keys.forEach(v => {
+    const bills = groups.get(v);
+    const bad = bills.filter(r => shareKind(r) === 'discrepancy');
+    const open = bills.filter(r => !['verified', 'discrepancy'].includes(shareKind(r)));
+    const name = v ? vehShort(v) : 'No vehicle no.';
+    let t;
+    if(!bad.length && !open.length) t = 'all okay';
+    else{
+      const parts = [];
+      if(bad.length) parts.push(`${bad.length} mistake${bad.length === 1 ? '' : 's'}`);
+      if(open.length) parts.push(`${open.length} not checked yet`);
+      const okN = bills.length - bad.length - open.length;
+      t = parts.join(', ') + (okN ? ', balance all okay' : '');
+    }
+    lines.push(`${name} - ${t}`);
+    if(detailed){
+      bad.forEach(r => {
+        lines.push(`   • ${r.parsed.partyName || r.filename} (${r.parsed.invoiceNumber || 'no inv no'})`);
+        gatherBillDiscrepancies(r).forEach(d => lines.push(`      – ${d}`));
+      });
+      open.forEach(r => lines.push(`   • ${r.parsed.partyName || r.filename} (${r.parsed.invoiceNumber || 'no inv no'}) — ${(STATUS_META[shareKind(r)] || STATUS_META.name).label}`));
+    }
+  });
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+function showVehicleReport(){
+  let ov = document.getElementById('vehReport');
+  if(ov) ov.remove();
+  ov = document.createElement('div');
+  ov.id = 'vehReport'; ov.className = 'veh-report';
+  let detailed = false;
+  const render = () => {
+    const txt = vehicleReportText(detailed);
+    ov.innerHTML = `<div class="veh-box">
+      <div class="veh-head"><b>🚚 Vehicle report</b><button type="button" class="veh-x" title="Close">✕</button></div>
+      <label class="veh-opt"><input type="checkbox" id="vehDet" ${detailed ? 'checked' : ''}> Include the mistakes under each vehicle</label>
+      <textarea id="vehTxt" spellcheck="false">${escapeHtml(txt)}</textarea>
+      <div class="veh-actions"><button type="button" id="vehCopy" class="bar-btn primary">📋 Copy for WhatsApp</button><span id="vehMsg"></span></div>
+    </div>`;
+    ov.querySelector('.veh-x').addEventListener('click', () => ov.remove());
+    ov.querySelector('#vehDet').addEventListener('change', e => { detailed = e.target.checked; render(); });
+    ov.querySelector('#vehCopy').addEventListener('click', async () => {
+      const t = ov.querySelector('#vehTxt').value, msg = ov.querySelector('#vehMsg');
+      try{ await navigator.clipboard.writeText(t); msg.textContent = '✓ Copied'; }
+      catch(e){ ov.querySelector('#vehTxt').select(); document.execCommand('copy'); msg.textContent = '✓ Copied'; }
+    });
+  };
+  ov.addEventListener('click', e => { if(e.target === ov) ov.remove(); });
+  document.body.appendChild(ov);
+  render();
+}
+
 function drawDayImage(){
   const recs = tabRecords().sort((a, b) => a.seq - b.seq);
   const skipped = window.__skipped.filter(s => s.kind === 'failed' && inTab(s));
