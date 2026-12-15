@@ -472,6 +472,18 @@ function convertExcelQtyToBilledUnit(nos, row, planRow){
     else{ row.category = isFivePct(ps.label) ? 'direct5' : (unitClass(row.unit) === 'kg' ? 'directKg' : 'directNos'); }
   }
   row.planNos = nos;
+  row.planBundle = null;
+  if(planRow) row._planCode = planRow.code;
+  // Bundled wire (MS wire 25kg bundle …): the plan may give bundles ("Ms wire 20g · 2") or kg
+  // ("gi wire 20g · 25"). Take whichever reading is nearer the billed kg.
+  if(unitClass(row.unit) === 'kg'){
+    const w = bundleKgFor(row);
+    if(w){
+      const asBundles = nos * w, q = Number(row.quantity);
+      if(!isNaN(q) && Math.abs(q - asBundles) < Math.abs(q - nos)){ row.planBundle = { n: nos, w }; return asBundles; }
+    }
+    return nos;
+  }
   if(row.category === 'sheet' || row.category === 'roll'){
     const H = row.heightFt;
     const L = (row.customLengthFt !== null && row.customLengthFt !== '' && !isNaN(row.customLengthFt)) ? row.customLengthFt : (rules[row.category] || {}).lengthFt;
@@ -479,6 +491,17 @@ function convertExcelQtyToBilledUnit(nos, row, planRow){
     return nos * L * H;
   }
   return nos;
+}
+
+// Bundle weight for a kg line: the item list (bill name, then the plan code), else "25kg bundle"
+// written in the bill name or plan code. null = not a bundled item.
+function bundleKgFor(row){
+  const mi = masterSingleForDescription(row.description);
+  if(mi && mi.bundleKg > 0) return +mi.bundleKg;
+  const mp = row._planCode ? masterSingleForCode(row._planCode) : null;
+  if(mp && mp.bundleKg > 0) return +mp.bundleKg;
+  const m = (String(row.description || '') + ' ' + String(row._planCode || '')).match(/(\d+(?:\.\d+)?)\s*kg\s*bundle/i);
+  return m ? +m[1] : null;
 }
 
 // ---- Parser calibration (column bands measured off real CLT bills) ---------------------------
@@ -538,6 +561,16 @@ function computeRow(row){
   if(cat.taxPct !== 18) infoNotes.push(`priced at ${cat.taxPct}% tax`);
 
   let qtyCalc = null;
+  // Bundled wire: billed kg should be whole bundles.
+  let bundleWarning = null;
+  if(unitClass(row.unit) === 'kg'){
+    const w = bundleKgFor(row);
+    if(w){
+      const rem = row.quantity % w;
+      if(rem > 0.05 && (w - rem) > 0.05) bundleWarning = `${fmtQty(row.quantity)} kg doesn't divide evenly into ${fmtQty(w)} kg bundles`;
+    }
+  }
+  if(row.planBundle && row.excelCode) qtyCalc = `${fmtQty(row.planBundle.n)} bundle${row.planBundle.n === 1 ? '' : 's'} × ${fmtQty(row.planBundle.w)} kg`;
   if((row.category === 'sheet' || row.category === 'roll') && row.planNos != null && row.excelCode){
     const L = (row.customLengthFt !== null && row.customLengthFt !== '' && !isNaN(row.customLengthFt)) ? row.customLengthFt : cat.lengthFt;
     qtyCalc = `${fmtQty(row.planNos)} nos × ${L} × ${row.heightFt} ft`;
@@ -549,10 +582,10 @@ function computeRow(row){
     expectedRate, expectedAmount,
     flagged: rateMismatch || qtyMismatch || itemMismatch || notDispatched || otherIssues.length > 0,
     pending: expectedRate === null,
-    bundleWarning: null,
+    bundleWarning,
     qtyMismatch, qtyWarning, rateMismatch, rateWarning,
     itemMismatch, itemMismatchWarning: itemMismatch ? 'Item name Mismatch' : null,
-    notDispatched, notDispatchedWarning: notDispatched ? `Billed ${fmtQty(row.quantity)} but nothing was ordered (plan qty 0)` : null,
+    notDispatched, notDispatchedWarning: notDispatched ? notDispatchedText(row) : null,
     otherIssues, infoNotes, qtyCalc
   };
 }

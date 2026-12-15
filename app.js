@@ -4,7 +4,7 @@
 // per browser/machine so an "updated" notice can be shown after an update (see
 // loadPersisted()). This is purely a tracking label — it has no effect on parsing
 // or matching logic.
-const APP_VERSION = 'v8.11';
+const APP_VERSION = 'v9.1.0';
 // The Invoice Audit Google Sheet — opened from "Sync & login", the sidebar and the master screens.
 // The sheet script also reports its own address on every sync, which takes over if it ever moves.
 // v8.3: the company's Apps Script web app is built in — nobody has to paste it. (Redeploy with
@@ -2272,7 +2272,8 @@ function applyMasterToRow(row){
   let cat = mapMasterCategory(it.category, row.unit);
   // Never let the list turn a line billed per sq.ft / kg into a sheet or roll (height × length) line.
   const bu = unitKey(row.unit);
-  if(cat && /sheet|roll/.test(cat) && ['sqft', 'kg', 'sqmtr', 'mtr'].includes(bu)) cat = null;
+  // (Ernakulam only: there sheets / rolls are billed per piece or roll. Calicut bills them in sq.ft.)
+  if(cat && /sheet|roll/.test(cat) && (bu === 'kg' || (BRANCH.key !== 'clt' && ['sqft', 'sqmtr', 'mtr'].includes(bu)))) cat = null;
   if(cat && rules[cat]) row.category = cat;
   if(it.ht != null) row.heightFt = it.ht;
   if(it.len != null){
@@ -3825,6 +3826,11 @@ function waBox(ctx, y, lines, kind, head){
 }
 // What other people see (WhatsApp pictures, discrepancy log): a missing slab rate is only a note
 // for the person checking, so a bill whose only open point is that counts as verified.
+// Same wording in both branches: the billed quantity with its unit (UQC) as printed on the bill.
+function notDispatchedText(row){
+  const u = String(row.unit || '').trim();
+  return `Billed ${fmtQty(row.quantity)}${u ? ' ' + u : ''}, but nothing was dispatched`;
+}
 function shareKind(r){ return r.statusKind === 'slab' ? 'verified' : r.statusKind; }
 function waStamp(record){
   const k = shareKind(record);

@@ -730,7 +730,7 @@ function computeRow(row){
   // Simplified per feedback: the code reference (e.g. "1x1x10x5") reads as noise in a screenshot
   // meant for someone else to read at a glance — just say what happened and how much.
   const notDispatched = !!row.notDispatchedButBilled;
-  const notDispatchedWarning = notDispatched ? `Item not dispatched but billed ${fmtQty(row.quantity)}` : null;
+  const notDispatchedWarning = notDispatched ? notDispatchedText(row) : null;
 
   const pending = expectedRate === null;
 
