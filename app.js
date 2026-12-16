@@ -4,7 +4,7 @@
 // per browser/machine so an "updated" notice can be shown after an update (see
 // loadPersisted()). This is purely a tracking label — it has no effect on parsing
 // or matching logic.
-const APP_VERSION = 'v9.3.0';
+const APP_VERSION = 'v9.4.0';
 // The Invoice Audit Google Sheet — opened from "Sync & login", the sidebar and the master screens.
 // The sheet script also reports its own address on every sync, which takes over if it ever moves.
 // v8.3: the company's Apps Script web app is built in — nobody has to paste it. (Redeploy with
@@ -292,6 +292,7 @@ function renderLogPanel(){
 // and could equally back the CSV export's per-row issue text — one source of truth for "what
 // counts as wrong with this bill" instead of two copies that can quietly drift apart.
 function gatherBillDiscrepancies(record){
+  if(record && record._kept) return (record._details || []).slice();
   const issues = [];
   if(record.partyMismatch) issues.push('Party name mismatch');
   if(record.ewayPresent === false) issues.push('e-Way Bill missing');
@@ -451,7 +452,7 @@ function showExcelStatus(){
   excelStatus.style.background=''; excelStatus.style.borderColor=''; excelStatus.style.color='';
   const totalItems = data.blocks.reduce((s,b) => s + b.rows.length, 0);
   const skippedTotal = data.blocks.reduce((s,b) => s + (b.skippedRows || []).length, 0);
-  excelStatus.innerHTML = `✓ Loaded <b>${escapeHtml(excelFileName || 'rate sheet')}</b>${excelLoadedAt ? ` (${escapeHtml(excelLoadedAt)})` : ''} — ${data.blocks.length} customers, ${totalItems} rate lines${skippedTotal ? ` (${skippedTotal} marked 0 qty — not dispatched)` : ''}. Drop another file to replace it. <span class="clear-link" id="clearAllLink">Clear all</span>`;
+  excelStatus.innerHTML = `✓ Loaded <b>${escapeHtml(excelFileName || 'rate sheet')}</b>${excelLoadedAt ? ` (${escapeHtml(excelLoadedAt)})` : ''} — ${data.blocks.length} customers, ${totalItems} rate lines${skippedTotal ? ` (${skippedTotal} marked 0 qty — not dispatched)` : ''}. Drop another file to replace it. <span class="clear-link" id="clearAllLink">Clear files</span>`;
   document.getElementById('clearAllLink').addEventListener('click', clearAllBills);
 }
 function loadExcelFile(file){
@@ -1946,6 +1947,25 @@ const STATUS_META = {
 // v8: "Check dispatch list" and "Check local bills" are two tabs; each shows and counts only its own bills.
 function inTab(x){ return !!(x && x.local) === (currentView === 'local'); }
 function tabRecords(){ return window.__records.filter(inTab); }
+// ---- The day: bills from files already cleared stay in the day's reports -------------------------
+// "Clear files" keeps a short copy of each checked bill here (per tab) so the day summary, vehicle
+// report and CSV still cover the whole day; "Clear day" empties it and starts fresh.
+window.__dayKept = window.__dayKept || [];
+function keptCopy(r){
+  return { id: 'kept-' + r.id, seq: r.seq, filename: r.filename, local: !!r.local, _kept: true,
+    statusKind: shareKind(r), currentDiscrepancyCount: r.currentDiscrepancyCount || 0, slabLoss: r.slabLoss || 0,
+    selectedBlockName: r.selectedBlockName || null, items: [], _lines: (r.items || []).length,
+    _details: gatherBillDiscrepancies(r), _excel: r.local ? null : (excelFileName || null),
+    parsed: { partyName: r.parsed.partyName, invoiceNumber: r.parsed.invoiceNumber, invoiceDate: r.parsed.invoiceDate,
+      vehicleNo: r.parsed.vehicleNo || null, taxableTotal: r.parsed.taxableTotal, grandTotal: r.parsed.grandTotal } };
+}
+function keptInTab(){ return window.__dayKept.filter(inTab); }
+// Everything checked today in this tab: kept bills + the ones on screen (a bill checked again
+// on screen replaces its kept copy).
+function dayRecords(){
+  const now = tabRecords(), inv = new Set(now.map(r => normalize(r.parsed.invoiceNumber)).filter(Boolean));
+  return [...keptInTab().filter(k => !inv.has(normalize(k.parsed.invoiceNumber))), ...now];
+}
 function overviewRows(){
   const blockCounts = {};
   tabRecords().forEach(r => { if(r.selectedBlockName) blockCounts[r.selectedBlockName] = (blockCounts[r.selectedBlockName] || 0) + 1; });
@@ -1987,7 +2007,7 @@ const OVERVIEW_FILTERS = [
 
 function renderOverview(){
   const rows = overviewRows();
-  if(!rows.length){ overviewEl.innerHTML = ''; overviewEl.classList.remove('show'); toTopBtn.classList.remove('show'); return; }
+  if(!rows.length && !keptInTab().length){ overviewEl.innerHTML = ''; overviewEl.classList.remove('show'); toTopBtn.classList.remove('show'); return; }
   overviewEl.classList.add('show');
   toTopBtn.classList.add('show');
   const filterFn = (OVERVIEW_FILTERS.find(f => f[0] === overviewFilter) || OVERVIEW_FILTERS[0])[2];
@@ -2031,6 +2051,8 @@ function renderOverview(){
       <div>
         <h3>Bill overview</h3>
         <div class="ov-sub">${bills} bill${bills === 1 ? '' : 's'} · <b>${verified}</b> verified · <b>${attention}</b> need${attention === 1 ? 's' : ''} attention</div>
+        ${(() => { const k = keptInTab(); if(!k.length) return ''; const bad = k.filter(x => x.statusKind === 'discrepancy').length;
+          return `<div class="ov-sub" style="color:var(--ink-soft);">Earlier today (files cleared): <b>${k.length}</b> bill${k.length === 1 ? '' : 's'} · ${k.length - bad} okay · ${bad} with mistakes — included in the day summary and vehicle report</div>`; })()}
         ${batchLine}
       </div>
       <div class="ov-actions">
@@ -2040,7 +2062,8 @@ function renderOverview(){
         ${currentView === 'local' ? '' : '<button id="ovVeh" title="Vehicle-wise result of the day — copy and send">🚚 Vehicle report</button>'}
         <button id="ovSendLog" title="Write every bill's current result to the Audit Log tab of the Google Sheet">📤 Send all to Audit Log</button>
         <label class="ov-collapse"><input type="checkbox" id="ovCollapse" ${document.body.classList.contains('collapse-verified') ? 'checked' : ''}> Fold verified bills</label>
-        <button id="ovClear" class="ov-danger" title="Removes every bill and the rate sheet / loading plan">Clear all</button>
+        <button id="ovClear" class="ov-danger" title="Removes these bills and the rate sheet / loading plan — the day summary keeps them (for the next lorry)">Clear files</button>
+        <button id="ovClearDay" class="ov-danger" title="Removes everything in this tab, including the bills kept for the day summary — start a fresh day">Clear day</button>
       </div>
     </div>
     <div class="ov-chips">${chips}</div>
@@ -2064,6 +2087,7 @@ function renderOverview(){
   });
   overviewEl.querySelector('#ovCollapse').addEventListener('change', e => document.body.classList.toggle('collapse-verified', e.target.checked));
   overviewEl.querySelector('#ovClear').addEventListener('click', clearAllBills);
+  overviewEl.querySelector('#ovClearDay').addEventListener('click', clearDay);
 }
 
 function elementForSeq(seq){
@@ -2093,6 +2117,14 @@ function jumpToNextAttention(){
 
 function exportDaySummary(){
   const out = [['#', 'File', 'Party on bill', 'Excel customer', 'Invoice #', 'Invoice date', 'Lines', 'Subtotal', 'Grand total', 'Status', 'Discrepancies', 'Read check', 'Reason (not read / skipped)']];
+  // bills from files cleared earlier in the day
+  const onScreen = new Set(tabRecords().map(r => normalize(r.parsed.invoiceNumber)).filter(Boolean));
+  keptInTab().filter(k => !onScreen.has(normalize(k.parsed.invoiceNumber))).forEach(k => {
+    const meta = STATUS_META[k.statusKind] || STATUS_META.name;
+    out.push(['#' + k.seq, k.filename, k.parsed.partyName || '', k.selectedBlockName || '', k.parsed.invoiceNumber || '', k.parsed.invoiceDate || '', k._lines,
+      k.parsed.taxableTotal ?? '', k.parsed.grandTotal ?? '', k.statusKind === 'discrepancy' ? `Discrepancy (${k.currentDiscrepancyCount})` : meta.label,
+      (k._details || []).join(' | '), '', '(earlier file, cleared)']);
+  });
   overviewRows().forEach(r => {
     const meta = STATUS_META[r.kind] || STATUS_META.name;
     if(r.isRecord){
@@ -2119,12 +2151,30 @@ function downloadCsv(rows, filename){
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function clearAllBills(){
+// Two clears:
+//   Clear files — this lorry's bills and its Excel go; the day's summary keeps them (next lorry).
+//   Clear day   — everything in this tab, including what the day summary kept; start fresh.
+function clearAllBills(){ clearTab(false); }
+function clearDay(){ clearTab(true); }
+function clearTab(wholeDay){
   const local = currentView === 'local';
   const n = tabRecords().length + window.__skipped.filter(inTab).length;
-  if(!n && (local || !excelWorkbookData)) return;
-  const what = local ? `${n} local sales bill file(s)` : `${n} bill file(s) and the ${BRANCH.text.excelMain.replace(/^Drop /, '').replace(/ here$/, '')}`;
-  if(!confirm(`Clear all — remove ${what} and start fresh?\n\nThe ${local ? 'dispatch-list bills' : 'local sales bills'}, discrepancy log, Parser report, rules and the Google Sheet data are kept.`)) return;
+  const kept = keptInTab().length;
+  if(!n && (local || !excelWorkbookData) && !(wholeDay && kept)) return;
+  const files = local ? `${n} local sales bill file(s)` : `${n} bill file(s) and the ${BRANCH.text.excelMain.replace(/^Drop /, '').replace(/ here$/, '')}`;
+  const msg = wholeDay
+    ? `Clear day — remove ${files}${kept ? ` and the ${kept} bill(s) kept from earlier files` : ''}, and start a fresh day?\n\nThe day summary, vehicle report and CSV start from zero. The discrepancy log in the Google Sheet is kept.`
+    : `Clear files — remove ${files}?\n\nThe bills already checked stay in today's day summary, vehicle report and CSV (${n ? 'they will show as "earlier today"' : 'nothing new to keep'})${syncCfg() && n ? ', and their results are sent to the Audit Log' : ''}. Use "Clear day" to start a fresh day.`;
+  if(!confirm(msg)) return;
+  if(wholeDay) window.__dayKept = window.__dayKept.filter(k => !inTab(k));
+  else{
+    // their latest results go to the Audit Log first (a bill sent before is updated, not repeated)
+    if(syncCfg() && tabRecords().length) sendBillsToSheetLog(tabRecords());
+    // keep a short copy of each bill for the day (a bill already kept is replaced by its newer check)
+    const fresh = tabRecords().map(keptCopy);
+    const inv = new Set(fresh.map(k => normalize(k.parsed.invoiceNumber)).filter(Boolean));
+    window.__dayKept = window.__dayKept.filter(k => !(inTab(k) && inv.has(normalize(k.parsed.invoiceNumber)))).concat(fresh);
+  }
   const gone = new Set(tabRecords().map(r => r.id));
   window.__records = window.__records.filter(r => !gone.has(r.id));
   window.__skipped = window.__skipped.filter(x => !inTab(x));
@@ -2132,7 +2182,8 @@ function clearAllBills(){
   skippedArea.querySelectorAll('[data-entry-id]').forEach(b => { if((b.dataset.local === '1') === local) b.remove(); });
   if(!local){ excelWorkbookData = null; excelFileName = null; excelLoadedAt = null; showExcelStatus(); }
   document.getElementById('restoredNote').innerHTML = '';
-  if(!window.__records.length && !window.__skipped.length) uploadSeq = 0;
+  // bill numbers (#) keep counting through the day so the day summary has no repeats
+  if(!window.__records.length && !window.__skipped.length && !window.__dayKept.length) uploadSeq = 0;
   lastJumpSeq = 0; lastBatchSummary = null;
   updateExportBarVisibility();
   renderTally();
@@ -3515,7 +3566,7 @@ function sessionSnapshot(){
     records: window.__records,
     skipped: window.__skipped.map(x => Object.assign({}, x, { file: undefined })),
     excel: excelWorkbookData, excelName: excelFileName, excelAt: excelLoadedAt,
-    uploadSeq, lastBatchSummary
+    uploadSeq, lastBatchSummary, dayKept: window.__dayKept
   });
 }
 async function saveSessionNow(){
@@ -3535,7 +3586,8 @@ async function restoreSession(){
     if(s.excel && s.excel.blocks){ excelWorkbookData = s.excel; excelFileName = s.excelName || null; excelLoadedAt = s.excelAt || null; showExcelStatus(); }
     window.__records = Array.isArray(s.records) ? s.records : [];
     window.__skipped = Array.isArray(s.skipped) ? s.skipped : [];
-    uploadSeq = s.uploadSeq || Math.max(0, ...window.__records.map(r => r.seq || 0), ...window.__skipped.map(r => r.seq || 0));
+    window.__dayKept = Array.isArray(s.dayKept) ? s.dayKept : [];
+    uploadSeq = s.uploadSeq || Math.max(0, ...window.__records.map(r => r.seq || 0), ...window.__skipped.map(r => r.seq || 0), ...window.__dayKept.map(r => r.seq || 0));
     lastBatchSummary = s.lastBatchSummary || null;
     window.__skipped.forEach(e => { if(e.kind !== 'duplicate') renderSkippedEntry(e); });
     window.__records.forEach(r => {
@@ -3547,7 +3599,7 @@ async function restoreSession(){
     renderOverview();
     const n = window.__records.length + window.__skipped.length;
     if(n || excelWorkbookData){
-      document.getElementById('restoredNote').innerHTML = `<div class="restored-note">↺ Carried on from ${escapeHtml(s.savedAt || 'last time')}: ${n} file${n === 1 ? '' : 's'}${excelWorkbookData ? ' and the ' + escapeHtml(excelFileName || 'rate sheet') : ''}. They stay until you press "Clear all".</div>`;
+      document.getElementById('restoredNote').innerHTML = `<div class="restored-note">↺ Carried on from ${escapeHtml(s.savedAt || 'last time')}: ${n} file${n === 1 ? '' : 's'}${excelWorkbookData ? ' and the ' + escapeHtml(excelFileName || 'rate sheet') : ''}. They stay until you press "Clear files" or "Clear day".</div>`;
     }
   }finally{
     sessionRestoring = false;
@@ -4042,7 +4094,7 @@ function drawBillImage(record){
 //   8212 - 2 mistakes, balance all okay
 //   9027 - all okay
 function vehicleReportText(detailed){
-  const recs = tabRecords().filter(r => !r.local).sort((a, b) => a.seq - b.seq);
+  const recs = dayRecords().filter(r => !r.local).sort((a, b) => a.seq - b.seq);
   if(!recs.length) return '';
   // the bills' own date (the most common one), else today
   const dc = {};
@@ -4109,7 +4161,7 @@ function showVehicleReport(){
 }
 
 function drawDayImage(){
-  const recs = tabRecords().sort((a, b) => a.seq - b.seq);
+  const recs = dayRecords().sort((a, b) => a.seq - b.seq);
   const skipped = window.__skipped.filter(s => s.kind === 'failed' && inTab(s));
   const { c, ctx } = waCanvas(400 + recs.length * 64 + skipped.length * 40);
   let y = waHeader(ctx, `INVOICE AUDIT · ${(BRANCH.key === 'clt' ? 'CALICUT · KANNUR' : 'ERNAKULAM')} · ${currentView === 'local' ? 'LOCAL SALES' : 'DISPATCH LIST'} · DAY SUMMARY`, fmtDate(new Date()), 'ok') + 22;
