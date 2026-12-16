@@ -4,7 +4,7 @@
 // per browser/machine so an "updated" notice can be shown after an update (see
 // loadPersisted()). This is purely a tracking label — it has no effect on parsing
 // or matching logic.
-const APP_VERSION = 'v9.2.0';
+const APP_VERSION = 'v9.3.0';
 // The Invoice Audit Google Sheet — opened from "Sync & login", the sidebar and the master screens.
 // The sheet script also reports its own address on every sync, which takes over if it ever moves.
 // v8.3: the company's Apps Script web app is built in — nobody has to paste it. (Redeploy with
@@ -302,8 +302,7 @@ function gatherBillDiscrepancies(record){
     ? excelWorkbookData.blocks.find(b => b.customerName === record.selectedBlockName)
     : null;
   if(block){
-    const claimedCodes = new Set(record.items.map(r => r.excelCode).filter(Boolean).map(normalize));
-    block.activeRows.filter(r => !claimedCodes.has(normalize(r.code))).forEach(r => {
+    unbilledPlanRows(record, block).forEach(r => {
       const label = findCodeLabel(r.code);
       issues.push(`Item dispatched but not billed — Excel: ${r.code}${label ? ' — ' + label : ''} (${planQtyText(r)})`);
     });
@@ -465,7 +464,7 @@ function loadExcelFile(file){
   const reader = new FileReader();
   reader.onload = () => {
     try{
-      const data = parseExcelWorkbook(reader.result);
+      const data = mergeSamePartyBlocks(parseExcelWorkbook(reader.result));
       if(!data.blocks.length){
         excelStatus.className = 'excel-status show';
         excelStatus.style.background = 'var(--red-bg)'; excelStatus.style.borderColor='var(--red)'; excelStatus.style.color='var(--red)';
@@ -526,6 +525,78 @@ function refreshOrderedQtyFromExcel(record, row){
   if(converted !== null) row.orderedQty = converted;
 }
 
+// ---- One party, two bills ----------------------------------------------------------------------
+// A party can get two bills on the same lorry. Its items are either back to back under one name in
+// the loading list, or the second lot sits at the tail of the tab under the same name again. Both
+// end up as ONE block here, and every bill picked for that block is checked against it together:
+// an item counts as billed if any of the party's bills has it, and a split item (12 sheets, billed
+// 6 + 6) is compared on the total.
+function partyMergeKey(name){
+  return String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\b(2nd|second|3rd|third|another|next|extra)\s+bill\b|\bbill\s+(no\s+)?\d+\b|\b\d+\s*(st|nd|rd|th)\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+function mergeSamePartyBlocks(data){
+  if(!data || !data.blocks) return data;
+  const out = [], byKey = new Map();
+  data.blocks.forEach(b => {
+    const k = partyMergeKey(b.customerName);
+    const first = k ? byKey.get(k) : null;
+    if(!first){ out.push(b); if(k) byKey.set(k, b); return; }
+    // same party again further down the tab: its rows join the first block
+    (b.rows || []).forEach(r => {
+      const same = first.rows.find(x => normalize(x.code) === normalize(r.code) && (x.rate === r.rate || x.rate == null || r.rate == null));
+      if(same && same.qty != null && r.qty != null){ same.qty += r.qty; if(same.rate == null) same.rate = r.rate; }
+      else first.rows.push(r);
+    });
+    first.mergedParts = (first.mergedParts || 1) + 1;
+  });
+  out.forEach(b => {
+    if(!b.mergedParts) return;
+    const isActive = BRANCH.key === 'clt' ? (r => r.qty > 0) : (r => r.qty !== 0 && r.qty !== null);
+    b.activeRows = b.rows.filter(isActive);
+    b.skippedRows = b.rows.filter(r => !isActive(r));
+  });
+  return { ...data, blocks: out };
+}
+// The other dispatch bills picked for the same party block, in bill order.
+function blockSiblings(record){
+  if(!record || record.local || !record.selectedBlockName) return [];
+  return window.__records.filter(o => o !== record && !o.local && o.selectedBlockName === record.selectedBlockName);
+}
+// Loading-list rows of this bill's party that no bill of that party has billed. Reported on the
+// party's first bill only, so a missing item isn't counted twice.
+function unbilledPlanRows(record, block){
+  if(!block) return [];
+  const sibs = blockSiblings(record);
+  if(sibs.some(o => o.seq < record.seq)) return [];
+  const claimed = new Set();
+  [record, ...sibs].forEach(o => o.items.forEach(r => { if(r.excelCode) claimed.add(normalize(r.excelCode)); }));
+  return block.activeRows.filter(r => !claimed.has(normalize(r.code)));
+}
+// Split items: what the other bills of the party billed comes off the plan qty on the first bill.
+// A qty typed by hand is left alone.
+function applySplitQty(record){
+  const sibs = blockSiblings(record);
+  record.items.forEach(row => {
+    if(row.orderedQtyFull === undefined) row.orderedQtyFull = row.orderedQty;
+    const full = row.orderedQtyFull;
+    const auto = row._splitQty !== undefined ? row._splitQty : full;
+    if(!row.excelCode || full === null || full === undefined || row.orderedQty !== auto){ row.splitNote = null; return; }
+    let other = 0; const on = [];
+    sibs.forEach(o => o.items.forEach(x => {
+      if(x.excelCode && normalize(x.excelCode) === normalize(row.excelCode) && unitKey(x.unit) === unitKey(row.unit)){
+        other += Number(x.quantity) || 0; on.push('#' + o.seq);
+      }
+    }));
+    // The party's first bill carries the total check (plan − what the others billed); a later bill
+    // is taken as billed, so a short / extra total is flagged once, not on every bill.
+    const firstWithCode = !sibs.some(o => o.seq < record.seq && o.items.some(x => x.excelCode && normalize(x.excelCode) === normalize(row.excelCode)));
+    const v = !other ? full : firstWithCode ? Math.max(0, Math.round((full - other) * 1000) / 1000) : (Number(row.quantity) || 0);
+    row.orderedQty = v; row._splitQty = v;
+    row.splitNote = other ? `plan ${qtyU(full, row.unit)}, ${qtyU(other, row.unit)} billed on ${[...new Set(on)].join(', ')}` : null;
+  });
+}
 function applyExcelMatch(record, block){
   const { assignment, candidates } = assignExcelRowsToBillLines(record, block);
   record.items.forEach((row, idx) => {
@@ -544,6 +615,7 @@ function applyExcelMatch(record, block){
       const converted = convertExcelQtyToBilledUnit(exRow.qty, row, exRow);
       if(converted !== null) row.orderedQty = converted;
     }
+    row.orderedQtyFull = row.orderedQty; delete row._splitQty; row.splitNote = null;
     // itemNameMismatch is intentionally left alone here — it's an independent human/system flag
     // (set in updateItemPreview), never a gate on whether the rate/qty auto-fill happens.
   });
@@ -793,7 +865,7 @@ function refreshMatchBox(record, card){
       resetItemsToUnmatched(record);
     }
     refreshMatchBox(record, card);
-    recalcCard(card);
+    recalcAllCards();   // the party's other bill(s), old and new, are re-checked too
   });
   box.querySelector('#partyMismatchBox').addEventListener('change', e => {
     record.partyMismatch = e.target.checked;
@@ -1297,8 +1369,7 @@ function renderMissingItems(card, record){
     : null;
   if(!block){ container.innerHTML = ''; return []; }
 
-  const claimedCodes = new Set(record.items.map(r => r.excelCode).filter(Boolean).map(normalize));
-  const missing = block.activeRows.filter(r => !claimedCodes.has(normalize(r.code)));
+  const missing = unbilledPlanRows(record, block);
 
   if(!missing.length){ container.innerHTML = ''; return []; }
   container.innerHTML = `<div class="missing-items-box">` + missing.map(r => {
@@ -1332,9 +1403,14 @@ function renderDiscrepancySummary(card, record){
   </div>` : '') + (gaps.length ? `<div class="slab-gaps">${gaps.map(g => `<div>❓ ${escapeHtml(g)}</div>`).join('')}</div>` : '');
 }
 
-function recalcCard(card){
+function recalcCard(card, noSiblings){
   const record = window.__records.find(r => r.id === card.dataset.recordId);
   if(!record) return;
+  applySplitQty(record);
+  // the party's other bill(s) depend on this one (split qty, items billed on either bill)
+  if(!noSiblings) blockSiblings(record).forEach(o => {
+    const c = document.querySelector(`.invoice-card[data-record-id="${o.id}"]`); if(c) recalcCard(c, true);
+  });
   const tbody = card.querySelector('[data-tbody]');
   let anyFlag = !!record.partyMismatch, anyPending = false;
   let sumBilled = 0, sumExpected = 0, allComputed = true;
@@ -1401,9 +1477,10 @@ function recalcCard(card){
     }else if(noteEl){ noteEl.remove(); }
 
     let qtyNoteEl = tr.querySelector('.qty-note');
-    if(result.qtyWarning){
+    if(result.qtyWarning || row.splitNote){
       if(!qtyNoteEl){ qtyNoteEl = document.createElement('div'); qtyNoteEl.className = 'qty-note'; tr.querySelector('.desc').appendChild(qtyNoteEl); }
-      qtyNoteEl.textContent = '⚠ ' + result.qtyWarning;
+      qtyNoteEl.textContent = result.qtyWarning ? '⚠ ' + result.qtyWarning + (row.splitNote ? ` (${row.splitNote})` : '') : `ⓘ Split with the party's other bill: ${row.splitNote}`;
+      qtyNoteEl.style.color = result.qtyWarning ? '' : 'var(--ink-soft)';
     }else if(qtyNoteEl){ qtyNoteEl.remove(); }
 
     let rateNoteEl = tr.querySelector('.rate-note');
@@ -1500,8 +1577,7 @@ exportBtn.addEventListener('click', () => {
       ? excelWorkbookData.blocks.find(b => b.customerName === record.selectedBlockName)
       : null;
     if(block){
-      const claimedCodes = new Set(record.items.map(r => r.excelCode).filter(Boolean).map(normalize));
-      block.activeRows.filter(r => !claimedCodes.has(normalize(r.code))).forEach(r => {
+      unbilledPlanRows(record, block).forEach(r => {
         rows.push([record.filename, record.parsed.invoiceNumber || '', '(Excel: ' + r.code + ')', '', '', r.qty ?? '', '', '', '', '', 'Item dispatched but not billed']);
       });
     }
@@ -2881,6 +2957,7 @@ function renderMasterPanel(){
     ${admin ? '' : `<p class="master-note">You are logged in as a checker — only an admin can change this list.</p>`}
     ${syncState.roleNote ? `<p class="master-note" style="color:var(--red);">⚠ ${escapeHtml(syncState.roleNote)}</p>` : ''}
     <div id="mForm"></div>
+    ${admin && masterTab === 'items' ? `<datalist id="mCatListT">${categorySuggestions().map(c => `<option value="${escapeHtml(c)}">`).join('')}</datalist><datalist id="mGrpListT">${itemCatSuggestions().map(c => `<option value="${escapeHtml(c)}">`).join('')}</datalist>` : ''}
     ${admin ? '<div class="sync-msg" id="mInlineMsg" style="margin:0 0 6px;min-height:18px;">Click any cell to type — it is saved when you click away or press Enter (Enter also moves down). Esc undoes.</div>' : ''}
     <div class="m-scroll"><table class="m-table" id="mTable"></table></div>`;
   masterPanel.innerHTML = html;
@@ -2997,20 +3074,23 @@ function masterShownRows(all){
 function wireInlineEdit(table){
   const def = MASTER_DEFS[masterTab];
   const toStr = (f, v) => v === null || v === undefined ? '' : String(v);
-  table.addEventListener('focusin', e => { const ed = e.target.closest('.m-ed'); if(ed) ed.dataset.orig = ed.textContent; });
+  // a cell is either a typed-in div or, for the category columns, an input with a pick list
+  const getV = ed => ed.tagName === 'INPUT' ? ed.value : ed.textContent;
+  const setV = (ed, v) => { if(ed.tagName === 'INPUT') ed.value = v; else ed.textContent = v; };
+  table.addEventListener('focusin', e => { const ed = e.target.closest('.m-ed'); if(ed) ed.dataset.orig = getV(ed); });
   table.addEventListener('keydown', e => {
     const ed = e.target.closest('.m-ed'); if(!ed) return;
-    if(e.key === 'Escape'){ ed.textContent = ed.dataset.orig || ''; ed.blur(); return; }
+    if(e.key === 'Escape'){ setV(ed, ed.dataset.orig || ''); ed.blur(); return; }
     if(e.key === 'Enter' || (e.key === 'Tab' && false)){
       e.preventDefault();
       // Enter: save and go to the same column on the next row — quick for typing a column of rates.
       const tr = ed.closest('tr'), next = tr.nextElementSibling && tr.nextElementSibling.querySelector(`.m-ed[data-k="${ed.dataset.k}"]`);
-      if(next){ next.focus(); const sel = getSelection(); sel.selectAllChildren(next); } else ed.blur();
+      if(next){ next.focus(); if(next.tagName === 'INPUT') next.select(); else getSelection().selectAllChildren(next); } else ed.blur();
     }
   });
   table.addEventListener('focusout', e => {
     const ed = e.target.closest('.m-ed'); if(!ed) return;
-    const txt = ed.textContent.replace(/\s+/g, ' ').trim();
+    const txt = getV(ed).replace(/\s+/g, ' ').trim();
     if(txt === (ed.dataset.orig || '').trim()) return;
     const tr = ed.closest('tr'), row = def.list()[+tr.dataset.i];
     if(!row) return;
@@ -3025,8 +3105,8 @@ function wireInlineEdit(table){
       return;
     }
     td.classList.remove('m-err'); td.title = '';
-    ed.textContent = toStr(null, row[ed.dataset.k]);
-    ed.dataset.orig = ed.textContent;
+    setV(ed, toStr(null, row[ed.dataset.k]));
+    ed.dataset.orig = getV(ed);
     if(msg){ msg.className = 'sync-msg ok'; msg.textContent = `✓ Saved "${row.name || row.item}" — sending to the Google Sheet.`; }
     // refresh what depends on the row: the calculated cells and the ⚠ tag
     def.fields.forEach((f, ci) => {
@@ -3085,6 +3165,9 @@ function renderMasterTable(){
     const cls = [f.num || f.k === 'max' ? 'num' : '', f.k === 'code' || f.k === 'from' || f.k === 'unit' ? 'mono' : '', f.k === 'name' || f.k === 'item' ? 'main' : '', f.ro ? 'muted' : ''].filter(Boolean).join(' ');
     const need = (f.k === 'name' || f.k === 'item') && masterTab !== 'parties' ? masterNeeds(masterTab, r) : [];
     const tag = need.length ? `<span class="need-tag" title="Type the missing details straight into this row">⚠ ${escapeHtml(need.join(' · '))}</span>` : '';
+    // Rate / item category: type to filter or pick from the list (input + datalist)
+    if(admin && !f.ro && masterTab === 'items' && (f.k === 'category' || f.k === 'group'))
+      return `<td class="${cls} m-edt"><input class="m-ed m-pick" data-k="${f.k}" list="${f.k === 'category' ? 'mCatListT' : 'mGrpListT'}" value="${escapeHtml(txt)}" spellcheck="false" placeholder="type or pick"></td>`;
     if(admin && !f.ro)   // typed straight into the table; saved when you click away / press Enter
       return `<td class="${cls} m-edt"><div class="m-ed" contenteditable="plaintext-only" spellcheck="false" data-k="${f.k}"${f.k === 'maxPct' ? ` data-ph="${SLAB_SET.maxPct}"` : f.k === 'from' ? ' data-ph="always"' : ''}>${escapeHtml(txt)}</div>${tag}</td>`;
     return `<td${cls ? ` class="${cls}"` : ''}${f.calc ? ` data-calc="${f.k}"` : ''}>${escapeHtml(txt)}${f.k === 'maxPct' && txt === '' ? `<span class="muted">${SLAB_SET.maxPct}</span>` : ''}${tag}</td>`;
@@ -3709,7 +3792,7 @@ function lineCheck(row, record){
   if(slabFlag) issues.push(slab.message);
   if(!record.local && result.flagged){
     if(result.rateMismatch) issues.push(result.rateWarning);
-    if(result.qtyMismatch) issues.push(result.qtyWarning);
+    if(result.qtyMismatch) issues.push(result.qtyWarning + (row.splitNote ? ` (${row.splitNote})` : ''));
     if(result.bundleWarning) issues.push(result.bundleWarning);
     if(result.itemMismatch) issues.push(result.itemMismatchWarning);
     if(result.notDispatched) issues.push(result.notDispatchedWarning);
