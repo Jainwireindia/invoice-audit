@@ -4,7 +4,7 @@
 // per browser/machine so an "updated" notice can be shown after an update (see
 // loadPersisted()). This is purely a tracking label — it has no effect on parsing
 // or matching logic.
-const APP_VERSION = 'v9.4.0';
+const APP_VERSION = 'v9.4.1';
 // The Invoice Audit Google Sheet — opened from "Sync & login", the sidebar and the master screens.
 // The sheet script also reports its own address on every sync, which takes over if it ever moves.
 // v8.3: the company's Apps Script web app is built in — nobody has to paste it. (Redeploy with
@@ -1271,6 +1271,7 @@ function renderCard(record, container, prepend){
 
   card.querySelector('[data-action="wa"]').addEventListener('click', e => copyBillImage(record, e.currentTarget));
   card.querySelector('[data-action="remove"]').addEventListener('click', () => {
+    keepForDay([record]);   // a removed bill still counts in the day's vehicle report until "Clear day"
     window.__records = window.__records.filter(r => r.id !== record.id);
     card.remove();
     updateExportBarVisibility();
@@ -1952,14 +1953,45 @@ function tabRecords(){ return window.__records.filter(inTab); }
 // report and CSV still cover the whole day; "Clear day" empties it and starts fresh.
 window.__dayKept = window.__dayKept || [];
 function keptCopy(r){
-  return { id: 'kept-' + r.id, seq: r.seq, filename: r.filename, local: !!r.local, _kept: true,
+  return { id: 'kept-' + r.id, seq: r.seq, filename: r.filename, local: !!r.local, _kept: true, branch: BRANCH.key,
     statusKind: shareKind(r), currentDiscrepancyCount: r.currentDiscrepancyCount || 0, slabLoss: r.slabLoss || 0,
     selectedBlockName: r.selectedBlockName || null, items: [], _lines: (r.items || []).length,
     _details: gatherBillDiscrepancies(r), _excel: r.local ? null : (excelFileName || null),
     parsed: { partyName: r.parsed.partyName, invoiceNumber: r.parsed.invoiceNumber, invoiceDate: r.parsed.invoiceDate,
       vehicleNo: r.parsed.vehicleNo || null, taxableTotal: r.parsed.taxableTotal, grandTotal: r.parsed.grandTotal } };
 }
-function keptInTab(){ return window.__dayKept.filter(inTab); }
+function keptInTab(){ return window.__dayKept.filter(k => inTab(k) && (k.branch || BRANCH.key) === BRANCH.key); }
+// Keep copies of bills for the day (a bill kept before is replaced by its newer check).
+function keepForDay(recs){
+  const fresh = recs.map(keptCopy);
+  const inv = new Set(fresh.map(k => normalize(k.parsed.invoiceNumber)).filter(Boolean));
+  window.__dayKept = window.__dayKept.filter(k => !((k.branch || BRANCH.key) === BRANCH.key && !!k.local === !!fresh[0]?.local && inv.has(normalize(k.parsed.invoiceNumber)))).concat(fresh);
+  saveDayShared();
+}
+// ---- The day, shared by both branches on this PC ------------------------------------------------
+// One store for Ernakulam and Calicut · Kannur: the bills kept for the day, plus a live copy of the
+// bills each branch has on screen, so the vehicle report covers both branches together.
+const DAY_KEY = 'day.shared';
+let dayShared = { kept: [], live: {} };
+async function loadDayShared(){
+  try{ const raw = await idbGet(DAY_KEY); if(raw){ const d = JSON.parse(raw); if(d && Array.isArray(d.kept)) dayShared = { kept: d.kept, live: d.live || {} }; } }catch(e){}
+  window.__dayKept = dayShared.kept;
+}
+function saveDayShared(){
+  dayShared.kept = window.__dayKept;
+  dayShared.live[BRANCH.key] = window.__records.filter(r => !r.local).map(keptCopy);
+  try{ idbSet(DAY_KEY, JSON.stringify(dayShared)); }catch(e){}
+}
+// Dispatch bills of the whole day, both branches: kept + the other branch's live bills + this
+// branch's bills on screen.
+function vehicleDayRecords(){
+  const here = dayRecords().filter(r => !r.local);
+  const seen = new Set(here.map(r => (r.branch || BRANCH.key) + '|' + normalize(r.parsed.invoiceNumber)).filter(k => !k.endsWith('|')));
+  const other = BRANCH.key === 'ekm' ? 'clt' : 'ekm';
+  const extra = [...window.__dayKept.filter(k => !k.local && k.branch === other), ...(dayShared.live[other] || [])]
+    .filter(k => { const key = other + '|' + normalize(k.parsed.invoiceNumber); if(!normalize(k.parsed.invoiceNumber)) return true; if(seen.has(key)) return false; seen.add(key); return true; });
+  return [...extra, ...here];
+}
 // Everything checked today in this tab: kept bills + the ones on screen (a bill checked again
 // on screen replaces its kept copy).
 function dayRecords(){
@@ -2007,7 +2039,7 @@ const OVERVIEW_FILTERS = [
 
 function renderOverview(){
   const rows = overviewRows();
-  if(!rows.length && !keptInTab().length){ overviewEl.innerHTML = ''; overviewEl.classList.remove('show'); toTopBtn.classList.remove('show'); return; }
+  if(!rows.length && !keptInTab().length && !(currentView !== 'local' && vehicleDayRecords().length)){ overviewEl.innerHTML = ''; overviewEl.classList.remove('show'); toTopBtn.classList.remove('show'); return; }
   overviewEl.classList.add('show');
   toTopBtn.classList.add('show');
   const filterFn = (OVERVIEW_FILTERS.find(f => f[0] === overviewFilter) || OVERVIEW_FILTERS[0])[2];
@@ -2053,6 +2085,8 @@ function renderOverview(){
         <div class="ov-sub">${bills} bill${bills === 1 ? '' : 's'} · <b>${verified}</b> verified · <b>${attention}</b> need${attention === 1 ? 's' : ''} attention</div>
         ${(() => { const k = keptInTab(); if(!k.length) return ''; const bad = k.filter(x => x.statusKind === 'discrepancy').length;
           return `<div class="ov-sub" style="color:var(--ink-soft);">Earlier today (files cleared): <b>${k.length}</b> bill${k.length === 1 ? '' : 's'} · ${k.length - bad} okay · ${bad} with mistakes — included in the day summary and vehicle report</div>`; })()}
+        ${(() => { if(currentView === 'local') return ''; const n = vehicleDayRecords().filter(r => (r.branch || BRANCH.key) !== BRANCH.key).length; if(!n) return '';
+          return `<div class="ov-sub" style="color:var(--ink-soft);">${BRANCH.key === 'ekm' ? 'Calicut · Kannur' : 'Ernakulam'} today: <b>${n}</b> bill${n === 1 ? '' : 's'} — included in the vehicle report</div>`; })()}
         ${batchLine}
       </div>
       <div class="ov-actions">
@@ -2166,14 +2200,21 @@ function clearTab(wholeDay){
     ? `Clear day — remove ${files}${kept ? ` and the ${kept} bill(s) kept from earlier files` : ''}, and start a fresh day?\n\nThe day summary, vehicle report and CSV start from zero. The discrepancy log in the Google Sheet is kept.`
     : `Clear files — remove ${files}?\n\nThe bills already checked stay in today's day summary, vehicle report and CSV (${n ? 'they will show as "earlier today"' : 'nothing new to keep'})${syncCfg() && n ? ', and their results are sent to the Audit Log' : ''}. Use "Clear day" to start a fresh day.`;
   if(!confirm(msg)) return;
-  if(wholeDay) window.__dayKept = window.__dayKept.filter(k => !inTab(k));
+  if(wholeDay){
+    window.__dayKept = window.__dayKept.filter(k => !(inTab(k) && (k.branch || BRANCH.key) === BRANCH.key));
+    // the vehicle report spans both branches — offer to start the other branch's day fresh too
+    const other = BRANCH.key === 'ekm' ? 'clt' : 'ekm', otherName = other === 'clt' ? 'Calicut · Kannur' : 'Ernakulam';
+    const otherN = window.__dayKept.filter(k => !k.local && k.branch === other).length + (dayShared.live[other] || []).length;
+    if(!local && otherN && confirm(`Also clear ${otherName}'s ${otherN} bill(s) from today's vehicle report?\n\nOK = both branches start a fresh day. Cancel = only this branch.\n(${otherName}'s bills on screen there stay until you clear them in ${otherName}.)`)){
+      window.__dayKept = window.__dayKept.filter(k => !(!k.local && k.branch === other));
+      dayShared.live[other] = [];
+    }
+  }
   else{
     // their latest results go to the Audit Log first (a bill sent before is updated, not repeated)
     if(syncCfg() && tabRecords().length) sendBillsToSheetLog(tabRecords());
     // keep a short copy of each bill for the day (a bill already kept is replaced by its newer check)
-    const fresh = tabRecords().map(keptCopy);
-    const inv = new Set(fresh.map(k => normalize(k.parsed.invoiceNumber)).filter(Boolean));
-    window.__dayKept = window.__dayKept.filter(k => !(inTab(k) && inv.has(normalize(k.parsed.invoiceNumber)))).concat(fresh);
+    if(tabRecords().length) keepForDay(tabRecords());
   }
   const gone = new Set(tabRecords().map(r => r.id));
   window.__records = window.__records.filter(r => !gone.has(r.id));
@@ -2183,7 +2224,7 @@ function clearTab(wholeDay){
   if(!local){ excelWorkbookData = null; excelFileName = null; excelLoadedAt = null; showExcelStatus(); }
   document.getElementById('restoredNote').innerHTML = '';
   // bill numbers (#) keep counting through the day so the day summary has no repeats
-  if(!window.__records.length && !window.__skipped.length && !window.__dayKept.length) uploadSeq = 0;
+  if(!window.__records.length && !window.__skipped.length && !keptInTab().length && !window.__dayKept.some(k => (k.branch || BRANCH.key) === BRANCH.key)) uploadSeq = 0;
   lastJumpSeq = 0; lastBatchSummary = null;
   updateExportBarVisibility();
   renderTally();
@@ -3566,16 +3607,18 @@ function sessionSnapshot(){
     records: window.__records,
     skipped: window.__skipped.map(x => Object.assign({}, x, { file: undefined })),
     excel: excelWorkbookData, excelName: excelFileName, excelAt: excelLoadedAt,
-    uploadSeq, lastBatchSummary, dayKept: window.__dayKept
+    uploadSeq, lastBatchSummary
   });
 }
 async function saveSessionNow(){
   clearTimeout(sessionTimer);
   if(sessionRestoring) return;
+  saveDayShared();
   try{ await idbSet('session.' + BRANCH.key, sessionSnapshot()); }
   catch(e){ console.warn('[session] not saved', e); }
 }
 async function restoreSession(){
+  await loadDayShared();
   let raw = null;
   try{ raw = await idbGet('session.' + BRANCH.key); }catch(e){}
   if(!raw) return;
@@ -3586,7 +3629,11 @@ async function restoreSession(){
     if(s.excel && s.excel.blocks){ excelWorkbookData = s.excel; excelFileName = s.excelName || null; excelLoadedAt = s.excelAt || null; showExcelStatus(); }
     window.__records = Array.isArray(s.records) ? s.records : [];
     window.__skipped = Array.isArray(s.skipped) ? s.skipped : [];
-    window.__dayKept = Array.isArray(s.dayKept) ? s.dayKept : [];
+    // (v9.4.0 kept the day inside the branch session — move it into the shared day store)
+    if(Array.isArray(s.dayKept) && s.dayKept.length){
+      const ids = new Set(window.__dayKept.map(k => k.id));
+      s.dayKept.forEach(k => { if(!ids.has(k.id)){ k.branch = k.branch || BRANCH.key; window.__dayKept.push(k); } });
+    }
     uploadSeq = s.uploadSeq || Math.max(0, ...window.__records.map(r => r.seq || 0), ...window.__skipped.map(r => r.seq || 0), ...window.__dayKept.map(r => r.seq || 0));
     lastBatchSummary = s.lastBatchSummary || null;
     window.__skipped.forEach(e => { if(e.kind !== 'duplicate') renderSkippedEntry(e); });
@@ -3605,7 +3652,7 @@ async function restoreSession(){
     sessionRestoring = false;
   }
 }
-window.addEventListener('pagehide', () => { if(!sessionRestoring) idbSet('session.' + BRANCH.key, sessionSnapshot()); });
+window.addEventListener('pagehide', () => { if(!sessionRestoring){ saveDayShared(); idbSet('session.' + BRANCH.key, sessionSnapshot()); } });
 document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'hidden') saveSessionNow(); });
 
 // ---- Branch switch ------------------------------------------------------------------------------
@@ -4094,8 +4141,10 @@ function drawBillImage(record){
 //   8212 - 2 mistakes, balance all okay
 //   9027 - all okay
 function vehicleReportText(detailed){
-  const recs = dayRecords().filter(r => !r.local).sort((a, b) => a.seq - b.seq);
+  const recs = vehicleDayRecords().sort((a, b) => ((a.branch || BRANCH.key) === BRANCH.key) - ((b.branch || BRANCH.key) === BRANCH.key) || a.seq - b.seq);
   if(!recs.length) return '';
+  const both = new Set(recs.map(r => r.branch || BRANCH.key)).size > 1;
+  const tag = r => both ? `[${(r.branch || BRANCH.key) === 'clt' ? 'CLT' : 'EKM'}] ` : '';
   // the bills' own date (the most common one), else today
   const dc = {};
   recs.forEach(r => { const d = toDDMMYYYY(r.parsed.invoiceDate); if(d) dc[d] = (dc[d] || 0) + 1; });
@@ -4125,10 +4174,10 @@ function vehicleReportText(detailed){
     lines.push(`${name} - ${t}`);
     if(detailed){
       bad.forEach(r => {
-        lines.push(`   • ${r.parsed.partyName || r.filename} (${r.parsed.invoiceNumber || 'no inv no'})`);
+        lines.push(`   • ${tag(r)}${r.parsed.partyName || r.filename} (${r.parsed.invoiceNumber || 'no inv no'})`);
         gatherBillDiscrepancies(r).forEach(d => lines.push(`      – ${d}`));
       });
-      open.forEach(r => lines.push(`   • ${r.parsed.partyName || r.filename} (${r.parsed.invoiceNumber || 'no inv no'}) — ${(STATUS_META[shareKind(r)] || STATUS_META.name).label}`));
+      open.forEach(r => lines.push(`   • ${tag(r)}${r.parsed.partyName || r.filename} (${r.parsed.invoiceNumber || 'no inv no'}) — ${(STATUS_META[shareKind(r)] || STATUS_META.name).label}`));
     }
   });
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
